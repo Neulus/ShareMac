@@ -2,6 +2,7 @@
 # Builds ShareMac.app into ./build.
 #   CONFIG=debug ./scripts/build-app.sh       # debug build
 #   SIGN_IDENTITY="Developer ID Application: …" ./scripts/build-app.sh
+#   VERSION=1.2.0 ./scripts/build-app.sh       # sets CFBundleShortVersionString (a leading "v" is dropped)
 # Signing identity, in order: $SIGN_IDENTITY, then "ShareMac Local Signing" (created by
 # scripts/create-signing-identity.sh, or by this script on first run), then ad-hoc.
 # Ad-hoc builds lose the Screen Recording permission after every rebuild.
@@ -18,6 +19,9 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/ShareMac"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+if [[ -n "${VERSION:-}" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION#v}" "$APP/Contents/Info.plist"
+fi
 
 ICONSET="build/AppIcon.iconset"
 if [[ ! -f build/AppIcon.icns ]]; then

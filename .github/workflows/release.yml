@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build ShareMac.app
+        env:
+          # No certificate on the runner: sign ad-hoc instead of creating a throwaway local identity.
+          SIGN_IDENTITY: "-"
+        run: VERSION="$TAG" ./scripts/build-app.sh
+
+      - name: Zip
+        run: ditto -c -k --keepParent build/ShareMac.app "ShareMac-$TAG.zip"
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "ShareMac-$TAG.zip" --clobber --repo "$GITHUB_REPOSITORY"

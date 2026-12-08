@@ -32,6 +32,10 @@ A native macOS take on [ShareX](https://getsharex.com): capture the screen, anno
 
 While annotating: `V R E L A P H T N S X B` switch tools, ↩ or double-click = Done, ⌘C copy, ⌘S save as, ⌘Z / ⇧⌘Z undo/redo, ⌫ delete selected, arrow keys nudge, right-click = pick a new region, Esc = cancel. Shift snaps lines to 45° and makes rectangles and ellipses square. With the Select tool, double-click a text annotation to edit it.
 
+## Download
+
+Every GitHub release has a `ShareMac-<tag>.zip` built by `.github/workflows/release.yml` (Apple silicon, macOS 26+). The build is ad-hoc signed and not notarized, so macOS blocks the first launch: unzip, move `ShareMac.app` to `/Applications`, then run `xattr -dr com.apple.quarantine /Applications/ShareMac.app`, or allow it under System Settings › Privacy & Security › Open Anyway.
+
 ## Build
 
 Requires macOS 26+ and Swift 6 (the Command Line Tools are enough, Xcode isn't needed).
