@@ -1,0 +1,46 @@
+# ShareMac
+
+A native macOS take on [ShareX](https://getsharex.com): capture the screen, annotate the frozen screenshot in place, and share it. Built with AppKit + SwiftUI and the macOS 26 Liquid Glass APIs.
+
+## Features
+
+- **Region capture with in-place annotation.** The screen freezes the moment you press the shortcut. Drag a region (or click a window to snap to it, click the desktop or press Space for the whole display). Then annotate right there, on the frozen screen, with a Liquid Glass toolbar next to the selection.
+  - Tools: select/move, rectangle, ellipse, line, arrow, pen, highlighter, text, step counter, spotlight, pixelate, blur
+  - 9-color palette, size slider, fill toggle, undo/redo, delete, resize handles for the selection
+  - Magnifier loupe with pixel coordinates and color, crosshair, live size label
+  - Actions: Done (runs the after-capture tasks), Copy, Save As, Pin to screen, Recognize text
+- **Window capture.** Hover to highlight a window, then click it. The window is captured on its own, even the parts covered by other windows, with its shadow if you want it.
+- **Full-screen capture** of the display under the pointer.
+- **Screen recording.** Record a region or a whole display to MP4 (with system audio and microphone if you turn them on) or to GIF. A glass HUD shows the timer with Stop and Discard buttons.
+- **OCR and QR codes.** Select a region and the text is recognized on your Mac with Vision and copied to the clipboard. QR codes and barcodes are decoded too.
+- **Screen color picker.** Uses the frozen screen and the magnifier. A click copies the hex value.
+- **Pin to screen.** Floating, always-on-top images. Scroll or pinch to zoom, ⌥-scroll to change opacity, drag to move, double-click or Esc to close, right-click for more.
+- **After-capture tasks** (ShareX style): copy to clipboard, save to a folder (PNG/JPEG/HEIC), play a sound, and show a floating Quick Access preview. You can drag the preview into another app, or use it to annotate, pin, OCR, or show the file in Finder.
+- **History** window with thumbnails, search, filters and quick actions. **Editor** for annotating any image file.
+- Global shortcuts you can change, delayed capture (3/5/10 s), and launch at login.
+
+## Default shortcuts
+
+| Action | Shortcut |
+|---|---|
+| Capture region | ⌥⇧4 |
+| Capture window | ⌥⇧5 |
+| Capture full screen | ⌥⇧3 |
+| Record screen (press again to stop) | ⌥⇧6 |
+| Capture text (OCR) | ⌥⇧2 |
+| Color picker | ⌥⇧C |
+
+While annotating: `V R E L A P H T N S X B` switch tools, ↩ or double-click = Done, ⌘C copy, ⌘S save as, ⌘Z / ⇧⌘Z undo/redo, ⌫ delete selected, arrow keys nudge, right-click = pick a new region, Esc = cancel. Shift snaps lines to 45° and makes rectangles and ellipses square. With the Select tool, double-click a text annotation to edit it.
+
+## Build
+
+Requires macOS 26+ and Swift 6 (the Command Line Tools are enough, Xcode isn't needed).
+
+```sh
+./scripts/build-app.sh             # → build/ShareMac.app
+open build/ShareMac.app
+```
+
+ShareMac runs in the menu bar. The first capture asks for **Screen & System Audio Recording** permission (System Settings › Privacy & Security).
+
+On first run, the build script creates a self-signed certificate called "ShareMac Local Signing" in your login keychain and signs every build with it. Because the app's identity stays the same, macOS keeps the permission and the login item across rebuilds. The certificate only works on your Mac. To share ShareMac with other people, build with an Apple Developer ID certificate: `SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/build-app.sh`, then notarize the app.

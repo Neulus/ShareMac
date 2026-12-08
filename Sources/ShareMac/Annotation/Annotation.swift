@@ -1,0 +1,368 @@
+import AppKit
+import CoreImage
+
+enum AnnotationTool: String, CaseIterable, Identifiable {
+    case select, rectangle, ellipse, line, arrow, pen, highlighter, text, counter, spotlight, pixelate, blur
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .select: "Select & Move"
+        case .rectangle: "Rectangle"
+        case .ellipse: "Ellipse"
+        case .line: "Line"
+        case .arrow: "Arrow"
+        case .pen: "Pen"
+        case .highlighter: "Highlighter"
+        case .text: "Text"
+        case .counter: "Step Counter"
+        case .spotlight: "Spotlight"
+        case .pixelate: "Pixelate"
+        case .blur: "Blur"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .select: "cursorarrow"
+        case .rectangle: "rectangle"
+        case .ellipse: "circle"
+        case .line: "line.diagonal"
+        case .arrow: "arrow.up.right"
+        case .pen: "pencil.tip"
+        case .highlighter: "highlighter"
+        case .text: "textformat"
+        case .counter: "1.circle"
+        case .spotlight: "flashlight.on.fill"
+        case .pixelate: "square.grid.3x3.fill"
+        case .blur: "drop.halffull"
+        }
+    }
+
+    /// Single-key shortcut while annotating.
+    var key: Character {
+        switch self {
+        case .select: "v"
+        case .rectangle: "r"
+        case .ellipse: "e"
+        case .line: "l"
+        case .arrow: "a"
+        case .pen: "p"
+        case .highlighter: "h"
+        case .text: "t"
+        case .counter: "n"
+        case .spotlight: "s"
+        case .pixelate: "x"
+        case .blur: "b"
+        }
+    }
+
+    var isEffect: Bool { self == .pixelate || self == .blur }
+    var isFreehand: Bool { self == .pen || self == .highlighter }
+    var usesFill: Bool { self == .rectangle || self == .ellipse || self == .text }
+}
+
+/// One shape drawn on a capture. Coordinates are in canvas points with a top-left origin.
+struct Annotation: Identifiable {
+    let id = UUID()
+    var tool: AnnotationTool
+    var start: CGPoint
+    var end: CGPoint
+    var points: [CGPoint] = []
+    var color: NSColor
+    var size: CGFloat
+    var filled = false
+    var text = ""
+    var number = 0
+    /// Pre-rendered pixelate/blur result for `rect`.
+    var effectImage: CGImage?
+
+    var rect: CGRect {
+        CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+    }
+
+    var strokeWidth: CGFloat { size }
+    var fontSize: CGFloat { 12 + size * 2.5 }
+    var counterRadius: CGFloat { 10 + size * 1.6 }
+
+    var textAttributes: [NSAttributedString.Key: Any] {
+        [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+         .foregroundColor: filled ? color.contrastingTextColor : color]
+    }
+
+    var textSize: CGSize {
+        let s = (text.isEmpty ? " " : text as NSString).size(withAttributes: textAttributes)
+        return CGSize(width: ceil(s.width), height: ceil(s.height))
+    }
+
+    static let textPadding: CGFloat = 6
+
+    var bounds: CGRect {
+        switch tool {
+        case .pen, .highlighter:
+            guard let first = points.first else { return .zero }
+            var r = CGRect(origin: first, size: .zero)
+            for p in points { r = r.union(CGRect(origin: p, size: .zero)) }
+            return r.insetBy(dx: -strokeWidth, dy: -strokeWidth)
+        case .text:
+            let pad = filled ? Self.textPadding : 0
+            return CGRect(origin: start, size: textSize).insetBy(dx: -pad, dy: -pad)
+        case .counter:
+            return CGRect(x: start.x - counterRadius, y: start.y - counterRadius, width: counterRadius * 2, height: counterRadius * 2)
+        case .line, .arrow:
+            return rect.insetBy(dx: -strokeWidth * 3, dy: -strokeWidth * 3)
+        default:
+            return rect
+        }
+    }
+
+    func hitTest(_ p: CGPoint) -> Bool {
+        let tolerance = max(6, strokeWidth)
+        switch tool {
+        case .line, .arrow:
+            return p.distance(toSegment: start, end) <= tolerance
+        case .pen, .highlighter:
+            let t = tool == .highlighter ? max(tolerance, strokeWidth * 2) : tolerance
+            return zip(points, points.dropFirst()).contains { p.distance(toSegment: $0, $1) <= t }
+                || (points.count == 1 && p.distance(to: points[0]) <= t)
+        case .rectangle, .ellipse:
+            if filled { return rect.insetBy(dx: -tolerance, dy: -tolerance).contains(p) }
+            let outer = rect.insetBy(dx: -tolerance, dy: -tolerance)
+            let inner = rect.insetBy(dx: tolerance, dy: tolerance)
+            return outer.contains(p) && (inner.isEmpty || !inner.contains(p))
+        default:
+            return bounds.contains(p)
+        }
+    }
+
+    mutating func offset(by d: CGVector) {
+        start = CGPoint(x: start.x + d.dx, y: start.y + d.dy)
+        end = CGPoint(x: end.x + d.dx, y: end.y + d.dy)
+        points = points.map { CGPoint(x: $0.x + d.dx, y: $0.y + d.dy) }
+    }
+
+    /// Whether the annotation is big enough to keep after the mouse is released.
+    var isMeaningful: Bool {
+        switch tool {
+        case .pen, .highlighter: return points.count > 1
+        case .text: return !text.isEmpty
+        case .counter: return true
+        case .line, .arrow: return start.distance(to: end) > 3
+        default: return rect.width > 3 && rect.height > 3
+        }
+    }
+}
+
+enum AnnotatorAction {
+    case done, copy, saveAs, pin, ocr, cancel
+}
+
+// MARK: - Rendering
+
+enum AnnotationRenderer {
+    /// Draws annotations into a context whose y axis points down (the current NSGraphicsContext must match `ctx`).
+    /// `area` bounds spotlight dimming.
+    static func draw(_ items: [Annotation], in ctx: CGContext, area: CGRect) {
+        for a in items where a.tool.isEffect { drawEffect(a, in: ctx) }
+        let spots = items.filter { $0.tool == .spotlight }
+        if !spots.isEmpty {
+            let path = CGMutablePath()
+            path.addRect(area)
+            for s in spots { path.addRoundedRect(in: s.rect, cornerWidth: min(8, s.rect.width / 2), cornerHeight: min(8, s.rect.height / 2)) }
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.setFillColor(NSColor.black.withAlphaComponent(0.55).cgColor)
+            ctx.fillPath(using: .evenOdd)
+            ctx.restoreGState()
+        }
+        for a in items where !a.tool.isEffect && a.tool != .spotlight { draw(a, in: ctx) }
+    }
+
+    private static func drawEffect(_ a: Annotation, in ctx: CGContext) {
+        if let img = a.effectImage {
+            ctx.drawFlipped(img, in: a.rect)
+        } else {
+            ctx.saveGState()
+            ctx.setFillColor(NSColor.gray.withAlphaComponent(0.35).cgColor)
+            ctx.fill(a.rect)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.8).cgColor)
+            ctx.setLineDash(phase: 0, lengths: [4, 4])
+            ctx.stroke(a.rect, width: 1)
+            ctx.restoreGState()
+        }
+    }
+
+    private static func applyShadow(_ ctx: CGContext) {
+        ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: NSColor.black.withAlphaComponent(0.35).cgColor)
+    }
+
+    static func draw(_ a: Annotation, in ctx: CGContext) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        let color = a.color.cgColor
+        ctx.setStrokeColor(color)
+        ctx.setFillColor(color)
+        ctx.setLineWidth(a.strokeWidth)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        switch a.tool {
+        case .rectangle:
+            applyShadow(ctx)
+            let r = a.rect
+            let path = CGPath(roundedRect: r, cornerWidth: min(3, r.width / 2), cornerHeight: min(3, r.height / 2), transform: nil)
+            ctx.addPath(path)
+            if a.filled { ctx.fillPath() } else { ctx.strokePath() }
+        case .ellipse:
+            applyShadow(ctx)
+            ctx.addEllipse(in: a.rect)
+            if a.filled { ctx.fillPath() } else { ctx.strokePath() }
+        case .line:
+            applyShadow(ctx)
+            ctx.move(to: a.start)
+            ctx.addLine(to: a.end)
+            ctx.strokePath()
+        case .arrow:
+            applyShadow(ctx)
+            drawArrow(from: a.start, to: a.end, width: a.strokeWidth, in: ctx)
+        case .pen:
+            applyShadow(ctx)
+            ctx.addPath(smoothPath(a.points))
+            ctx.strokePath()
+        case .highlighter:
+            ctx.setBlendMode(.multiply)
+            ctx.setStrokeColor(a.color.withAlphaComponent(0.45).cgColor)
+            ctx.setLineWidth(max(12, a.strokeWidth * 4))
+            ctx.setLineCap(.square)
+            ctx.addPath(smoothPath(a.points))
+            ctx.strokePath()
+        case .text:
+            drawText(a, in: ctx)
+        case .counter:
+            applyShadow(ctx)
+            let r = a.counterRadius
+            ctx.fillEllipse(in: CGRect(x: a.start.x - r, y: a.start.y - r, width: r * 2, height: r * 2))
+            ctx.setShadow(offset: .zero, blur: 0)
+            ctx.setStrokeColor(NSColor.white.cgColor)
+            ctx.setLineWidth(max(1.5, r * 0.1))
+            ctx.strokeEllipse(in: CGRect(x: a.start.x - r, y: a.start.y - r, width: r * 2, height: r * 2).insetBy(dx: r * 0.05, dy: r * 0.05))
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: r * 1.05, weight: .bold),
+                .foregroundColor: a.color.contrastingTextColor,
+            ]
+            let s = "\(a.number)" as NSString
+            let size = s.size(withAttributes: attrs)
+            s.draw(at: CGPoint(x: a.start.x - size.width / 2, y: a.start.y - size.height / 2), withAttributes: attrs)
+        case .select, .spotlight, .pixelate, .blur:
+            break
+        }
+    }
+
+    private static func drawText(_ a: Annotation, in ctx: CGContext) {
+        let size = a.textSize
+        if a.filled {
+            let bg = CGRect(origin: a.start, size: size).insetBy(dx: -Annotation.textPadding, dy: -Annotation.textPadding)
+            ctx.saveGState()
+            applyShadow(ctx)
+            ctx.addPath(CGPath(roundedRect: bg, cornerWidth: 6, cornerHeight: 6, transform: nil))
+            ctx.fillPath()
+            ctx.restoreGState()
+        } else {
+            applyShadow(ctx)
+        }
+        (a.text as NSString).draw(at: a.start, withAttributes: a.textAttributes)
+    }
+
+    static func drawArrow(from s: CGPoint, to e: CGPoint, width: CGFloat, in ctx: CGContext) {
+        let angle = atan2(e.y - s.y, e.x - s.x)
+        let length = s.distance(to: e)
+        let headLength = min(max(14, width * 4.5), length * 0.9)
+        let spread: CGFloat = .pi / 7
+        let base = CGPoint(x: e.x - cos(angle) * headLength * 0.85, y: e.y - sin(angle) * headLength * 0.85)
+        ctx.move(to: s)
+        ctx.addLine(to: base)
+        ctx.strokePath()
+        let left = CGPoint(x: e.x - cos(angle - spread) * headLength, y: e.y - sin(angle - spread) * headLength)
+        let right = CGPoint(x: e.x - cos(angle + spread) * headLength, y: e.y - sin(angle + spread) * headLength)
+        ctx.move(to: e)
+        ctx.addLine(to: left)
+        ctx.addLine(to: right)
+        ctx.closePath()
+        ctx.setLineWidth(max(1, width * 0.5))
+        ctx.drawPath(using: .fillStroke)
+    }
+
+    static func smoothPath(_ pts: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = pts.first else { return path }
+        path.move(to: first)
+        if pts.count < 3 {
+            pts.dropFirst().forEach { path.addLine(to: $0) }
+            if pts.count == 1 { path.addLine(to: first) }
+            return path
+        }
+        for i in 1..<pts.count - 1 {
+            let mid = CGPoint(x: (pts[i].x + pts[i + 1].x) / 2, y: (pts[i].y + pts[i + 1].y) / 2)
+            path.addQuadCurve(to: mid, control: pts[i])
+        }
+        path.addLine(to: pts[pts.count - 1])
+        return path
+    }
+}
+
+/// Renders pixelate / blur regions from the untouched source image.
+enum EffectRenderer {
+    private static let context = CIContext(options: [.cacheIntermediates: false])
+
+    static func render(_ tool: AnnotationTool, rect: CGRect, size: CGFloat, source: CGImage, scale: CGFloat) -> CGImage? {
+        guard let crop = source.cropped(toPoints: rect, scale: scale) else { return nil }
+        let input = CIImage(cgImage: crop)
+        let extent = input.extent
+        let output: CIImage?
+        switch tool {
+        case .pixelate:
+            let f = CIFilter(name: "CIPixellate")!
+            f.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
+            f.setValue(max(6, size * 2.5) * scale, forKey: kCIInputScaleKey)
+            f.setValue(CIVector(x: extent.minX, y: extent.minY), forKey: kCIInputCenterKey)
+            output = f.outputImage
+        case .blur:
+            let f = CIFilter(name: "CIGaussianBlur")!
+            f.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
+            f.setValue(max(4, size * 2) * scale, forKey: kCIInputRadiusKey)
+            output = f.outputImage
+        default:
+            output = nil
+        }
+        guard let output else { return nil }
+        return context.createCGImage(output.cropped(to: extent), from: extent)
+    }
+}
+
+// MARK: - Helpers
+
+extension CGPoint {
+    func distance(to p: CGPoint) -> CGFloat { hypot(x - p.x, y - p.y) }
+
+    func distance(toSegment a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let len2 = dx * dx + dy * dy
+        guard len2 > 0 else { return distance(to: a) }
+        let t = max(0, min(1, ((x - a.x) * dx + (y - a.y) * dy) / len2))
+        return distance(to: CGPoint(x: a.x + t * dx, y: a.y + t * dy))
+    }
+}
+
+extension NSColor {
+    var contrastingTextColor: NSColor {
+        guard let c = usingColorSpace(.sRGB) else { return .white }
+        let luminance = 0.299 * c.redComponent + 0.587 * c.greenComponent + 0.114 * c.blueComponent
+        return luminance > 0.65 ? .black : .white
+    }
+
+    var hexString: String {
+        guard let c = usingColorSpace(.sRGB) else { return "#000000" }
+        return String(format: "#%02X%02X%02X", Int(round(c.redComponent * 255)), Int(round(c.greenComponent * 255)), Int(round(c.blueComponent * 255)))
+    }
+}

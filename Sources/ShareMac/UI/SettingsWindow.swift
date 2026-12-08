@@ -1,0 +1,233 @@
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+
+@MainActor
+enum SettingsWindow {
+    private static var window: NSWindow?
+
+    static func show() {
+        NSApp.activate()
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let hosting = NSHostingController(rootView: SettingsView())
+        // Fixed size: letting SwiftUI drive the window size (preferredContentSize) makes the
+        // tabbed grouped forms fight AppKit's constraint pass until AppKit throws.
+        hosting.sizingOptions = []
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "ShareMac Settings"
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.setContentSize(SettingsView.size)
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.window = window
+    }
+}
+
+struct SettingsView: View {
+    static let size = CGSize(width: 540, height: 560)
+
+    var body: some View {
+        TabView {
+            Tab("General", systemImage: "gearshape") { GeneralSettings() }
+            Tab("Capture", systemImage: "camera.viewfinder") { CaptureSettings() }
+            Tab("Recording", systemImage: "record.circle") { RecordingSettings() }
+            Tab("Shortcuts", systemImage: "keyboard") { ShortcutSettings() }
+        }
+        .padding(.top, 8)
+        .frame(width: Self.size.width, height: Self.size.height)
+    }
+}
+
+private struct GeneralSettings: View {
+    @ObservedObject private var prefs = Preferences.shared
+
+    var body: some View {
+        Form {
+            Section("After capture") {
+                Toggle("Copy image to clipboard", isOn: $prefs.copyToClipboard)
+                Toggle("Save image to capture folder", isOn: $prefs.saveToFile)
+                Toggle("Show floating preview", isOn: $prefs.showQuickAccess)
+                Toggle("Play capture sound", isOn: $prefs.playSound)
+            }
+            Section("Text recognition") {
+                Toggle("Show recognized text in a window", isOn: $prefs.ocrShowWindow)
+            }
+            Section("Files") {
+                LabeledContent("Capture folder") {
+                    HStack {
+                        Text((prefs.saveFolderPath as NSString).abbreviatingWithTildeInPath)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                        Button("Choose…") { chooseFolder() }
+                    }
+                }
+                Picker("Image format", selection: $prefs.imageFormat) {
+                    ForEach(ImageFormat.allCases) { Text($0.title).tag($0) }
+                }
+                if prefs.imageFormat != .png {
+                    LabeledContent("Quality") {
+                        Slider(value: $prefs.jpegQuality, in: 0.4...1) { Text("Quality") }
+                            .labelsHidden()
+                    }
+                }
+            }
+            Section {
+                Toggle("Launch ShareMac at login", isOn: $prefs.launchAtLogin)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = prefs.saveFolder
+        if panel.runModal() == .OK, let url = panel.url { prefs.saveFolderPath = url.path }
+    }
+}
+
+private struct CaptureSettings: View {
+    @ObservedObject private var prefs = Preferences.shared
+
+    var body: some View {
+        Form {
+            Section("Region capture") {
+                Toggle("Show magnifier", isOn: $prefs.showMagnifier)
+                Toggle("Show crosshair", isOn: $prefs.showCrosshair)
+                Toggle("Include mouse pointer", isOn: $prefs.showCursor)
+            }
+            Section("Window capture") {
+                Toggle("Include window shadow", isOn: $prefs.windowShadow)
+            }
+            Section("Annotator keys") {
+                Text(AnnotationTool.allCases.map { "\(String($0.key).uppercased()) \($0.title)" }.joined(separator: " · "))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Text("↩ Done · ⌘C Copy · ⌘S Save As · ⌘Z Undo · ⌫ Delete · Space Full screen · Right-click Reselect · Esc Cancel")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct RecordingSettings: View {
+    @ObservedObject private var prefs = Preferences.shared
+
+    var body: some View {
+        Form {
+            Section("Output") {
+                Picker("Format", selection: $prefs.recordingFormat) {
+                    ForEach(RecordingFormat.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Picker("Frame rate", selection: $prefs.recordingFPS) {
+                    ForEach([15, 24, 30, 60], id: \.self) { Text("\($0) fps").tag($0) }
+                }
+            }
+            Section("Content") {
+                Toggle("Show mouse pointer", isOn: $prefs.recordCursor)
+                Toggle("Record system audio", isOn: $prefs.recordSystemAudio)
+                    .disabled(prefs.recordingFormat == .gif)
+                Toggle("Record microphone", isOn: $prefs.recordMicrophone)
+                    .disabled(prefs.recordingFormat == .gif)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct ShortcutSettings: View {
+    @ObservedObject private var prefs = Preferences.shared
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(HotkeyAction.allCases) { action in
+                    LabeledContent {
+                        ShortcutRecorder(shortcut: Binding(
+                            get: { prefs.hotkeys[action] },
+                            set: { prefs.hotkeys[action] = $0 }
+                        ))
+                    } label: {
+                        Label(action.title, systemImage: action.symbol)
+                    }
+                }
+            } footer: {
+                Text("Shortcuts work system-wide. Click a shortcut, then press the new key combination. ⌫ clears it, Esc cancels.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Button("Restore Defaults") {
+                    prefs.hotkeys = Dictionary(uniqueKeysWithValues: HotkeyAction.allCases.map { ($0, $0.defaultShortcut) })
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Click-to-record global shortcut field.
+struct ShortcutRecorder: View {
+    @Binding var shortcut: Shortcut?
+    @ViewState private var recording = false
+    @ViewState private var monitor: Any?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button { recording ? stop() : start() } label: {
+                Text(recording ? "Press keys…" : (shortcut?.displayString ?? "Not Set"))
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(recording ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                    .frame(minWidth: 96)
+            }
+            .buttonStyle(.glass)
+            if shortcut != nil, !recording {
+                Button { shortcut = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.small)
+                    .help("Clear shortcut")
+            }
+        }
+        .onDisappear { stop() }
+    }
+
+    private func start() {
+        recording = true
+        HotkeyCenter.shared.setSuspended(true)
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let code = Int(event.keyCode)
+            let mods = event.modifierFlags.intersection(Shortcut.relevant)
+            if code == kVK_Escape, mods.isEmpty {
+                stop()
+            } else if (code == kVK_Delete || code == kVK_ForwardDelete), mods.isEmpty {
+                shortcut = nil
+                stop()
+            } else if mods.isEmpty, !Shortcut.isFunctionKey(code) {
+                NSSound.beep()
+            } else {
+                shortcut = Shortcut(keyCode: code, modifiers: mods)
+                stop()
+            }
+            return nil
+        }
+    }
+
+    private func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        guard recording else { return }
+        recording = false
+        HotkeyCenter.shared.setSuspended(false)
+    }
+}

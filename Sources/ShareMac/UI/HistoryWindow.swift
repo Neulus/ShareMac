@@ -1,0 +1,235 @@
+import AppKit
+import QuickLookThumbnailing
+import SwiftUI
+
+/// Async QuickLook thumbnail for a file, cached in memory.
+struct FileThumbnail: View {
+    let url: URL
+    let size: CGSize
+
+    @ViewState private var image: NSImage?
+    private static let cache = NSCache<NSString, NSImage>()
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Rectangle().fill(.quaternary)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+        .task(id: url) { await load() }
+    }
+
+    private func load() async {
+        let key = "\(url.path)@\(Int(size.width))x\(Int(size.height))" as NSString
+        if let cached = Self.cache.object(forKey: key) {
+            image = cached
+            return
+        }
+        let request = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: size.width * 2, height: size.height * 2),
+                                                   scale: NSScreen.main?.backingScaleFactor ?? 2, representationTypes: .thumbnail)
+        guard let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) else { return }
+        Self.cache.setObject(rep.nsImage, forKey: key)
+        image = rep.nsImage
+    }
+}
+
+@MainActor
+enum HistoryWindow {
+    private static var window: NSWindow?
+
+    static func show() {
+        NSApp.activate()
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let hosting = NSHostingController(rootView: HistoryView())
+        hosting.sceneBridgingOptions = [.toolbars, .title]
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Capture History"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.toolbarStyle = .unified
+        window.setContentSize(CGSize(width: 860, height: 600))
+        window.minSize = CGSize(width: 520, height: 360)
+        window.isReleasedWhenClosed = false
+        window.setFrameAutosaveName("ShareMacHistory")
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.window = window
+    }
+}
+
+private enum HistoryFilter: String, CaseIterable, Identifiable {
+    case all = "All", images = "Images", videos = "Recordings"
+    var id: String { rawValue }
+}
+
+private struct HistoryView: View {
+    @ObservedObject private var history = History.shared
+    @ViewState private var search = ""
+    @ViewState private var filter: HistoryFilter = .all
+    @ViewState private var confirmClear = false
+
+    private var items: [HistoryItem] {
+        history.items.filter { item in
+            switch filter {
+            case .all: true
+            case .images: item.kind == .image
+            case .videos: item.kind == .video
+            }
+        }.filter { search.isEmpty || $0.url.lastPathComponent.localizedCaseInsensitiveContains(search) }
+    }
+
+    var body: some View {
+        Group {
+            if items.isEmpty {
+                ContentUnavailableView {
+                    Label(history.items.isEmpty ? "No Captures Yet" : "No Matches", systemImage: "photo.on.rectangle.angled")
+                } description: {
+                    Text(history.items.isEmpty ? "Screenshots and recordings you save with ShareMac appear here." : "Try a different search.")
+                }
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 16)], spacing: 16) {
+                        ForEach(items) { item in HistoryCard(item: item) }
+                    }
+                    .padding(20)
+                }
+            }
+        }
+        .frame(minWidth: 520, minHeight: 360)
+        .searchable(text: $search, placement: .toolbar, prompt: "Search captures")
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Show", selection: $filter) {
+                    ForEach(HistoryFilter.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            }
+            ToolbarItem {
+                Button { NSWorkspace.shared.open(Preferences.shared.saveFolder) } label: {
+                    Label("Open Folder", systemImage: "folder")
+                }
+                .help("Open the capture folder")
+            }
+            ToolbarItem {
+                Button { confirmClear = true } label: {
+                    Label("Clear History", systemImage: "trash")
+                }
+                .help("Clear history (files are kept)")
+                .disabled(history.items.isEmpty)
+            }
+        }
+        .confirmationDialog("Clear the capture history?", isPresented: $confirmClear) {
+            Button("Clear History", role: .destructive) { history.clear() }
+        } message: {
+            Text("Files stay in your capture folder.")
+        }
+    }
+}
+
+private struct HistoryCard: View {
+    let item: HistoryItem
+    @ViewState private var hovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                FileThumbnail(url: item.url, size: CGSize(width: 240, height: 150))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 150)
+                    .clipShape(.rect(cornerRadius: 12))
+                if item.kind == .video {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 30))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .black.opacity(0.4))
+                }
+                if hovering {
+                    GlassEffectContainer(spacing: 6) {
+                        HStack(spacing: 6) { actions }
+                    }
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .padding(8)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.url.lastPathComponent)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(item.date.formatted(date: .abbreviated, time: .shortened)) · \(item.width)×\(item.height)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 4)
+        }
+        .padding(8)
+        .glassEffect(.regular, in: .rect(cornerRadius: 18))
+        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hovering = h } }
+        .onTapGesture(count: 2) { open() }
+        .onDrag { NSItemProvider(contentsOf: item.url) ?? NSItemProvider() }
+        .contextMenu {
+            Button("Open") { open() }
+            if item.kind == .image {
+                Button("Annotate") { AppServices.shared.openInEditor(item.url) }
+                Button("Copy Image") { copyImage() }
+                Button("Pin to Screen") { pin() }
+            }
+            Button("Copy File") { Clipboard.copy(fileURL: item.url) }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+            Divider()
+            Button("Remove from History") { History.shared.remove(item, trashFile: false) }
+            Button("Move to Trash", role: .destructive) { History.shared.remove(item, trashFile: true) }
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if item.kind == .image {
+            CardButton(symbol: "doc.on.doc", help: "Copy") { copyImage() }
+            CardButton(symbol: "pencil.and.scribble", help: "Annotate") { AppServices.shared.openInEditor(item.url) }
+            CardButton(symbol: "pin", help: "Pin to Screen") { pin() }
+        } else {
+            CardButton(symbol: "play.fill", help: "Open") { open() }
+        }
+        CardButton(symbol: "folder", help: "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+        CardButton(symbol: "trash", help: "Move to Trash") { History.shared.remove(item, trashFile: true) }
+    }
+
+    private func open() { NSWorkspace.shared.open(item.url) }
+
+    private func copyImage() {
+        guard let (image, scale) = ImageExport.load(item.url) else { return }
+        Clipboard.copy(image, scale: scale)
+        HUD.show("Copied to clipboard", symbol: "doc.on.clipboard")
+    }
+
+    private func pin() {
+        guard let (image, scale) = ImageExport.load(item.url) else { return }
+        PinController.show(image: image, scale: scale, frame: nil)
+    }
+}
+
+private struct CardButton: View {
+    let symbol: String
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 18, height: 18)
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+        .help(help)
+    }
+}
